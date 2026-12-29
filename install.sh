@@ -1,5 +1,6 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# Runs under plain sh (dash on Debian/Ubuntu), so avoid bash-only syntax
+set -eu
 
 # Gideon installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/GabrielOlufemi/gideon/master/install.sh | sh
@@ -32,9 +33,9 @@ TARGET_DIR="${INSTALL_DIR}/${NAME}-${PLATFORM}-${ARCH}"
 mkdir -p "$INSTALL_DIR"
 
 echo "Downloading $NAME for $PLATFORM/$ARCH..."
-if command -v curl &>/dev/null; then
+if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$DOWNLOAD_URL" -o "${INSTALL_DIR}/${ARCHIVE}"
-elif command -v wget &>/dev/null; then
+elif command -v wget >/dev/null 2>&1; then
     wget -q "$DOWNLOAD_URL" -O "${INSTALL_DIR}/${ARCHIVE}"
 else
     echo "Need curl or wget to download"
@@ -58,7 +59,7 @@ case ":$PATH:" in
         ;;
     *)
         SHELL_CONFIG=""
-        case "$SHELL" in
+        case "${SHELL:-}" in
             */zsh) SHELL_CONFIG="$HOME/.zshrc" ;;
             */bash)
                 [ "$OS" = "darwin" ] && SHELL_CONFIG="$HOME/.bash_profile" || SHELL_CONFIG="$HOME/.bashrc"

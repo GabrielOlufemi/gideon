@@ -4,6 +4,7 @@ import re
 import sys
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.box import Box
 from rich.padding import Padding
@@ -16,7 +17,7 @@ from rich.live import Live
 from rich import box
 
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 
 COLORS = {
@@ -43,11 +44,23 @@ LEFT_ONLY = Box(
 console = Console()
 CODE_INDENT = (0, 0, 0, 5)
 
+def visible(text: str) -> str:
+    """Make characters that could hide or reorder text on screen visible.
+
+    Used wherever the user has to judge what the model is about to do.
+    """
+    return re.sub(
+        r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]",
+        lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 256 else f"\\u{ord(m.group()):04x}",
+        text,
+    )
+
+
 def print_user(message: str) -> None:
     """Print user input, handling multiline messages properly."""
     lines = message.splitlines()
     for line in lines:
-        console.print(f"> {line}".ljust(console.width), style=COLORS["user_input"])
+        console.print(f"> {line}".ljust(console.width), style=COLORS["user_input"], markup=False)
     console.print()
     console.print(Rule(style="dim"))
     console.print("   Ctrl+C to interrupt", style=COLORS["tool_detail"])
@@ -58,14 +71,15 @@ def print_top_rule() -> None:
 
 def print_context_bar(prompt_tokens: int, completion_tokens: int, context_length: int | None, auto_mode: bool = False) -> None:
     """Print a compact context usage indicator, Claude-style."""
+    total = prompt_tokens + completion_tokens
     if not context_length or context_length <= 0:
+        print_tool(f"{total:,} tokens used (context size unknown for this model)")
         return
 
-    total = prompt_tokens + completion_tokens
-    pct = min(100, int((total / context_length) * 100))
+    pct = int((total / context_length) * 100)
 
     bar_len = 20
-    filled = int((pct / 100) * bar_len)
+    filled = min(bar_len, int((pct / 100) * bar_len))
     bar = "█" * filled + "░" * (bar_len - filled)
 
     if pct >= 90:
@@ -93,12 +107,12 @@ def print_context_bar(prompt_tokens: int, completion_tokens: int, context_length
 
 
 def print_tool(message: str) -> None:
-    console.print(f"   {message}", style=COLORS["tool_detail"])
+    console.print(f"   {message}", style=COLORS["tool_detail"], markup=False)
 
 
 def print_tool_summary(name: str, detail: str) -> None:
     """Print a compact single-line tool summary, Claude Code style."""
-    console.print(f"   [{COLORS['accent']}]{name}:[/{COLORS['accent']}] {detail}")
+    console.print(f"   [{COLORS['accent']}]{name}:[/{COLORS['accent']}] {escape(visible(detail))}")
 
 
 class StreamDisplay:
@@ -211,15 +225,21 @@ def print_reply(message: str) -> None:
 
 
 def print_error(message: str) -> None:
-    console.print(f"   {message}", style=COLORS["error"])
+    console.print(f"   {message}", style=COLORS["error"], markup=False)
 
 
-def print_permission(name: str, details: str) -> None:
+def print_permission(name: str, details: str, description: str | None = None) -> None:
+    """Show exactly what is being approved. Never parsed as markup, which would
+    hide anything in square brackets."""
+    body = Text()
+    if description:
+        body.append(visible(description) + "\n", style="dim")
+    body.append(visible(details))
     console.print()
     console.print(Padding(
         Panel(
-            details,
-            title=f"{name}",
+            body,
+            title=escape(name),
             title_align="left",
             border_style=COLORS["accent"],
             box=box.SQUARE,
@@ -231,36 +251,24 @@ def print_permission(name: str, details: str) -> None:
     console.print()
 
 
-def print_edit_diff(path: str, old_content: str | None, old_string: str, new_string: str) -> None:
-    """Unified diff for edit_file, Claude Code style."""
-    if old_content is None:
+def print_edit_diff(path: str, old_content: str | None, new_content: str, max_lines: int = 400) -> None:
+    """Unified diff of a file's full change, Claude Code style."""
+    diff_lines = list(difflib.unified_diff(
+        (old_content or "").splitlines(), new_content.splitlines(),
+        fromfile=f"a/{path}" if old_content is not None else "/dev/null", tofile=f"b/{path}",
+        n=3, lineterm="",
+    ))
+    if not diff_lines:
         return
 
-    # Replace old_string with new_string in the full content
-    modified = old_content.replace(old_string, new_string, 1)
-    if modified == old_content:
-        return  # nothing changed, bail
-
-    old_lines = old_content.splitlines(keepends=True)
-    new_lines = modified.splitlines(keepends=True)
-
-    diff = difflib.unified_diff(
-        old_lines, new_lines,
-        fromfile=f"a/{path}", tofile=f"b/{path}",
-        n=3,
-    )
-
-    diff_text = "".join(diff)
-    if not diff_text.strip():
-        return
-
+    shown = visible("\n".join(diff_lines[:max_lines]))
     console.print()
-    console.print(
-        Padding(
-            Syntax(diff_text, "diff", line_numbers=False),
-            INDENT,
+    console.print(Padding(Syntax(shown, "diff", line_numbers=False, word_wrap=True), INDENT))
+    if len(diff_lines) > max_lines:
+        console.print(
+            f"   ... {len(diff_lines) - max_lines} more diff lines not shown",
+            style="bold yellow", markup=False,
         )
-    )
 
 
 def print_write_summary(path: str, old_exists: bool, line_count: int) -> None:
@@ -270,7 +278,7 @@ def print_write_summary(path: str, old_exists: bool, line_count: int) -> None:
     console.print(Padding(
         Panel(
             f"{label} \u2014 {line_count} lines",
-            title=f"  {path}",
+            title=f"  {escape(visible(path))}",
             title_align="left",
             border_style=COLORS["accent"],
             box=box.SQUARE,
@@ -286,7 +294,7 @@ def print_write_summary(path: str, old_exists: bool, line_count: int) -> None:
 
 def print_welcome(cwd: str) -> None:
     left = (
-        f"[bold]Current Path:[/bold] [dim]{cwd}[/dim]\n"
+        f"[bold]Current Path:[/bold] [dim]{escape(cwd)}[/dim]\n"
         # "No model selected yet"
         "\n\n[bold]/commands[/bold] or [bold]/help[/bold] [dim]to view all commands"
         "\n[bold]/exit[/bold] [dim]to leave interface"
@@ -324,13 +332,13 @@ def print_welcome(cwd: str) -> None:
 
 def print_success(message: str) -> None:
     console.print()
-    console.print(f"   [{COLORS['accent']}]{message}[/{COLORS['accent']}]")
+    console.print(f"   [{COLORS['accent']}]{escape(message)}[/{COLORS['accent']}]")
     console.print()
 
 def print_info(lines: list[str]) -> None:
     console.print()
     for line in lines:
-        console.print(f"   [{COLORS['accent']}]{line}[/{COLORS['accent']}]")
+        console.print(f"   [{COLORS['accent']}]{escape(line)}[/{COLORS['accent']}]")
     console.print()
 
 
@@ -345,7 +353,7 @@ def print_history(context: list[dict]) -> None:
         if role == "user":
             content = msg.get("content") or ""
             for line in content.splitlines():
-                console.print(f"> {line}".ljust(console.width), style=COLORS["user_input"])
+                console.print(f"> {line}".ljust(console.width), style=COLORS["user_input"], markup=False)
             console.print()
             console.print(Rule(style="dim"))
 
@@ -381,11 +389,12 @@ def print_history(context: list[dict]) -> None:
                     try:
                         parsed = json.loads(args)
                         flat = ", ".join(f"{k}={v}" for k, v in parsed.items())
-                    except (json.JSONDecodeError, TypeError):
+                    except (json.JSONDecodeError, TypeError, AttributeError):
                         flat = args
+                    flat = visible(flat)
                     if len(flat) > console.width - 14:
                         flat = flat[:console.width - 18] + "..."
-                    console.print(f"   [{COLORS['accent']}]{name}:[/{COLORS['accent']}] {flat}")
+                    console.print(f"   [{COLORS['accent']}]{name}:[/{COLORS['accent']}] {escape(flat)}")
                 console.print()
                 console.print()
 

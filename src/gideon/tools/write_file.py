@@ -1,3 +1,4 @@
+from gideon.tools.edit_file import is_crlf, read_exact, write_exact
 from gideon.tools.pathsafe import BASE_PATH, is_safe_path
 
 
@@ -41,7 +42,14 @@ def write_file(path: str, content: str) -> str:
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        # Keep Windows line endings when overwriting a file that uses them
+        if target.exists() and "\r\n" not in content:
+            try:
+                if is_crlf(read_exact(target)):
+                    content = content.replace("\n", "\r\n")
+            except (OSError, UnicodeDecodeError):
+                pass
+        write_exact(target, content)
     except Exception as e:
         return f"Error writing to '{path}': {e}"
 

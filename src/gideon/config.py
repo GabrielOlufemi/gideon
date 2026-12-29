@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -14,6 +16,27 @@ DEFAULTS = {
 }
 
 _config_cache: dict | None = None
+
+
+def write_private_json(path: Path, data) -> None:
+    """Atomically write JSON that only the current user can read.
+
+    Used for the config (API key) and sessions (file contents). Writing to a
+    temp file first means a crash mid-write can't corrupt the existing file.
+    """
+    path = Path(path).resolve()  # keep symlinked configs as symlinks
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # created 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_config() -> dict:
@@ -37,9 +60,7 @@ def load_config() -> dict:
 def save_config(config: dict) -> None:
     global _config_cache
     _config_cache = config
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2)
+    write_private_json(CONFIG_PATH, config)
 
 # retrieves agent name -> incase I decide to change agent name
 def get_agent_name() -> str:
@@ -53,7 +74,7 @@ def is_configured() -> bool:
 def get_context_length() -> int | None:
     return load_config().get("context_length")
 
-def set_context_length(value: int) -> None:
+def set_context_length(value: int | None) -> None:
     config = load_config()
     config["context_length"] = value
     save_config(config)

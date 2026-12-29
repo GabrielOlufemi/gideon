@@ -1,7 +1,11 @@
+import codecs
+import locale
+import os
+import signal
 import subprocess
-import time
+import sys
 import threading
-from queue import Queue, Empty
+import time
 
 from rich.panel import Panel
 from rich.padding import Padding
@@ -54,24 +58,62 @@ RUN_BASH_SCHEMA = {
 }
 
 
-def _reader(pipe, queue: Queue) -> None:
-    """Read lines from a pipe into a queue."""
+class _Output:
+    """Collects a stream's text, keeping only the start and end if it's huge."""
+
+    HEAD = 30_000
+    TAIL = 20_000
+
+    def __init__(self):
+        self.head = ""
+        self.tail = ""
+        self.omitted = 0
+
+    def add(self, text: str) -> None:
+        room = self.HEAD - len(self.head)
+        self.head += text[:room]
+        self.tail += text[room:]
+        extra = len(self.tail) - self.TAIL
+        if extra > 0:
+            self.tail = self.tail[extra:]
+            self.omitted += extra
+
+    def text(self) -> str:
+        gap = f"\n[... {self.omitted:,} characters omitted ...]\n" if self.omitted else ""
+        return (self.head + gap + self.tail).replace("\r\n", "\n")
+
+    def last_lines(self, count: int) -> list[str]:
+        recent = self.tail if len(self.tail) > 10_000 else self.head[-10_000:] + self.tail
+        return recent.splitlines()[-count:]
+
+
+def _reader(pipe, output: _Output) -> None:
+    """Read a pipe as data arrives. Bytes that aren't valid text are replaced."""
+    decoder = codecs.getincrementaldecoder(locale.getpreferredencoding(False))(errors="replace")
     try:
-        for line in iter(pipe.readline, ""):
-            queue.put(line)
+        while True:
+            data = os.read(pipe.fileno(), 65536)
+            if not data:
+                break
+            output.add(decoder.decode(data))
+        output.add(decoder.decode(b"", final=True))
+    except OSError:
+        pass
     finally:
         pipe.close()
 
 
-def _drain(queue: Queue) -> list[str]:
-    """Non-blocking drain of all available items from a queue."""
-    lines = []
-    while True:
-        try:
-            lines.append(queue.get_nowait())
-        except Empty:
-            break
-    return lines
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill the shell and everything it started."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    process.kill()
+    process.wait()
 
 
 def run_bash(command: str) -> str:
@@ -81,27 +123,23 @@ def run_bash(command: str) -> str:
             command,
             shell=True,
             cwd=BASE_PATH,
+            stdin=subprocess.DEVNULL,  # nobody can type into it, so don't let it wait
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            start_new_session=sys.platform != "win32",  # lets us kill its children too
         )
     except Exception as e:
         return f"Error running '{command}': {e}"
 
-    out_queue: Queue = Queue()
-    err_queue: Queue = Queue()
-
-    out_thread = threading.Thread(target=_reader, args=(process.stdout, out_queue))
-    err_thread = threading.Thread(target=_reader, args=(process.stderr, err_queue))
-    out_thread.daemon = True
-    err_thread.daemon = True
-    out_thread.start()
-    err_thread.start()
+    out, err = _Output(), _Output()
+    threads = [
+        threading.Thread(target=_reader, args=(process.stdout, out), daemon=True),
+        threading.Thread(target=_reader, args=(process.stderr, err), daemon=True),
+    ]
+    for t in threads:
+        t.start()
 
     start = time.time()
-    out_lines: list[str] = []
-    err_lines: list[str] = []
     timed_out = False
 
     # Build the live display panel
@@ -111,64 +149,39 @@ def run_bash(command: str) -> str:
         INDENT,
     )
 
-    with Live(panel, refresh_per_second=15, transient=True) as live:
+    try:
+        with Live(panel, refresh_per_second=15, transient=True) as live:
+            while process.poll() is None:
+                if time.time() - start > BASH_TIMEOUT_SECONDS:
+                    _kill_tree(process)
+                    timed_out = True
+                    break
+                _render_panel(live, panel, text, out, err)
+                time.sleep(0.05)
 
-        while process.poll() is None:
-            elapsed = time.time() - start
-            if elapsed > BASH_TIMEOUT_SECONDS:
-                process.kill()
-                timed_out = True
-                break
+            for t in threads:
+                t.join(timeout=2)
+            _render_panel(live, panel, text, out, err)
+    except KeyboardInterrupt:
+        _kill_tree(process)
+        raise
 
-            new_out = _drain(out_queue)
-            new_err = _drain(err_queue)
-
-            if new_out or new_err:
-                out_lines.extend(new_out)
-                err_lines.extend(new_err)
-                _render_panel(live, panel, text, out_lines, err_lines)
-
-            time.sleep(0.05)
-
-        out_thread.join(timeout=2)
-        err_thread.join(timeout=2)
-
-        # Final drain
-        new_out = _drain(out_queue)
-        new_err = _drain(err_queue)
-        if new_out or new_err:
-            out_lines.extend(new_out)
-            err_lines.extend(new_err)
-
-        # Show final output before closing
-        if out_lines or err_lines:
-            _render_panel(live, panel, text, out_lines, err_lines)
-
-    if timed_out:
-        return (
-            f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds\n"
-            f"stdout: {''.join(out_lines)}\n"
-            f"stderr: {''.join(err_lines)}"
-        )
-
-    return (
-        f"exit code: {process.returncode}\n"
-        f"stdout: {''.join(out_lines)}\n"
-        f"stderr: {''.join(err_lines)}"
+    status = (
+        f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
+        if timed_out else f"exit code: {process.returncode}"
     )
+    return f"{status}\nstdout: {out.text()}\nstderr: {err.text()}"
 
 
 def _render_panel(
     live: Live,
     panel: Padding,
     text: Text,
-    out_lines: list[str],
-    err_lines: list[str],
+    out: _Output,
+    err: _Output,
 ) -> None:
     """Show the tail of stdout+stderr in the live panel."""
-    all_show = out_lines + err_lines
-    if len(all_show) > LIVE_MAX_LINES:
-        all_show = all_show[-LIVE_MAX_LINES:]
+    lines = (out.last_lines(LIVE_MAX_LINES) + err.last_lines(LIVE_MAX_LINES))[-LIVE_MAX_LINES:]
     text.truncate(0)
-    text.append("".join(all_show))
+    text.append("\n".join(lines))
     live.update(panel)

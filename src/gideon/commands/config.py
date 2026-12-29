@@ -3,7 +3,7 @@ from gideon.display import print_success
 from gideon.models import pick_model
 from gideon.onboarding import collect_api_key
 from gideon.picker import select_choice
-from gideon.exceptions import PickerCancelled
+from gideon.exceptions import NetworkError, PickerCancelled
 from gideon.display import print_success, print_error, print_info
 
 import questionary
@@ -63,6 +63,9 @@ def _update_model() -> None:
         new_model = pick_model()
     except PickerCancelled:
         return
+    except NetworkError as e:
+        print_error(f"Couldn't load the model list: {e}")
+        return
     
     config = load_config()
     config["model"] = new_model
@@ -73,9 +76,11 @@ def _update_model() -> None:
 
 def _view_config() -> None:
     config = load_config()
+    ctx_len = config.get("context_length")
     has_key = config.get("openrouter_api_key") is not None
 
     print_info([
         f"Model: {config.get('model')}",
+        f"Context window: {ctx_len:,} tokens" if ctx_len else "Context window: unknown",
         f"API key set: {'yes' if has_key else 'no'}",
     ])

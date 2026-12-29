@@ -14,7 +14,7 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             arch: x86_64
-          - os: macos-latest
+          - os: macos-15-intel  # macos-latest is Apple Silicon
             platform: darwin
             arch: x86_64
           - os: macos-latest
@@ -36,6 +36,12 @@ jobs:
 
       - name: Build binary (onedir)
         run: pyinstaller --onedir --name gideon --distpath dist --clean --noconfirm src/gideon/main.py
+
+      - name: Check binary architecture
+        if: matrix.platform == 'darwin'
+        run: |
+          file dist/gideon/gideon
+          file dist/gideon/gideon | grep -q "${{ matrix.arch }}"
 
       - name: Package archive
         shell: bash
