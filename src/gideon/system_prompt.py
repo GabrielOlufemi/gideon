@@ -10,12 +10,12 @@ def read_memory() -> str:
     if not MEMORY_FILE.exists():
         return ""
     try:
-        text = MEMORY_FILE.read_text(errors="replace")
+        text = MEMORY_FILE.read_text(encoding="utf-8", errors="replace")
         if len(text.encode("utf-8")) > MEMORY_MAX_BYTES:
             notice = "\n\n[memory truncated at size limit]"
             cap = MEMORY_MAX_BYTES - len(notice.encode("utf-8"))
             if cap > 0:
-                text = text[:cap]
+                text = text.encode("utf-8")[:cap].decode("utf-8", errors="ignore")
                 last_newline = text.rfind("\n")
                 if last_newline > 0:
                     text = text[:last_newline]

@@ -43,7 +43,7 @@ def read_file_range(path: str, start_line: int = 1, end_line: int | None = None)
         return f"Error: {path} is not a file"
 
     try:
-        lines = target.read_text().splitlines()
+        lines = target.read_text(encoding="utf-8").splitlines()
     except Exception as e:
         return f"Error reading '{path}': {e}"
 

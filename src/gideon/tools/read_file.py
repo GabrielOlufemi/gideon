@@ -32,6 +32,6 @@ def read_file(path: str) -> str:
         return f"Error: {path} is not a file"
 
     try:
-        return target.read_text()
+        return target.read_text(encoding="utf-8")
     except Exception as e:
         return f"Error reading '{path}' : {e}"

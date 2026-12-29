@@ -1,6 +1,6 @@
 [project]
 name = "gideon"
-version = "0.1.0"
+version = "0.2.2"
 description = "Gabriels coding agent that lives in your terminal"
 requires-python = ">=3.10"
 dependencies = [
@@ -11,6 +11,9 @@ dependencies = [
     "python-dotenv",
     "Pygments",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest"]
 
 [project.scripts]
 gideon = "gideon.main:main"

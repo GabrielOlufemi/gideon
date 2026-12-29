@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from datetime import datetime
 
-from gideon.config import CONFIG_DIR
+from gideon.config import CONFIG_DIR, write_private_json
 
 SESSIONS_ROOT = CONFIG_DIR / "sessions"
 
@@ -99,8 +99,8 @@ def save_session(path: Path, context: list[dict], model: str, auto_mode: bool = 
                  file_snapshots: list[dict] | None = None) -> None:
     """Save session with metadata. Preserves existing created time on re-save.
 
-    file_snapshots: a list of {turn_index, path, content} entries recording file
-                    states before they were modified by the model. Used for /rewind.
+    file_snapshots: FileHistory entries recording file states before they were
+                    modified by the model. Used for /rewind.
     """
 
     now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -130,8 +130,7 @@ def save_session(path: Path, context: list[dict], model: str, auto_mode: bool = 
         data["file_snapshots"] = file_snapshots
 
     try:
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
+        write_private_json(path, data)
     except OSError as e:
         raise RuntimeError(f"Could not write session file {path}: {e}") from e
 
@@ -154,6 +153,17 @@ def get_session_metadata(path: Path) -> dict:
         "created": data.get("created", ""),
         "updated": data.get("updated", ""),
     }
+
+
+def load_snapshots(path: Path) -> list[dict]:
+    """Return the file history saved with a session, or an empty list."""
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+    snapshots = data.get("file_snapshots") if isinstance(data, dict) else None
+    return snapshots if isinstance(snapshots, list) else []
 
 
 def load_session(path: Path) -> list[dict]:

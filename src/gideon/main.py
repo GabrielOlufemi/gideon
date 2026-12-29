@@ -2,16 +2,16 @@ from pathlib import Path
 
 from gideon.session_manager import get_session_dir, load_session, get_session_metadata
 from gideon.picker import pick_session
-from gideon.exceptions import PickerCancelled
+from gideon.exceptions import NetworkError, PickerCancelled
 
 from gideon.loop import run_loop
 
 from gideon.config import is_configured, load_config, save_config
 
 from gideon.onboarding import run_onboarding
-from gideon.models import pick_model
+from gideon.models import pick_model, refresh_context_length
 
-from gideon.display import print_welcome, print_history
+from gideon.display import print_error, print_welcome, print_history
 from gideon.display import VERSION
 
 import questionary
@@ -36,11 +36,15 @@ def main() -> None:
     saved_model = config.get("model")
     if saved_model:
         model = saved_model
+        refresh_context_length(model)
     else:
         try:
             model = pick_model()
         except PickerCancelled:
             print("No model selected. Exiting")
+            return
+        except NetworkError as e:
+            print_error(f"Couldn't load the model list: {e}")
             return
         config["model"] = model
         save_config(config)
@@ -56,7 +60,11 @@ def main() -> None:
         return
     
     if session_path.exists():
-        context = load_session(session_path)
+        try:
+            context = load_session(session_path)
+        except RuntimeError as e:
+            print_error(str(e))
+            return
         metadata = get_session_metadata(session_path)
         auto_mode = metadata.get("auto_mode", False)
         if context:

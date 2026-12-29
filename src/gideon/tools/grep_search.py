@@ -49,22 +49,20 @@ def _native_grep(pattern: str, target: Path, case_sensitive: bool) -> str | None
     for d in EXCLUDED_DIRS:
         exclude_args.extend(["--exclude-dir", d])
 
-    flags = ["-rn", "--max-count", "1"]
+    # -I skips binaries; the per-file cap only stops one file flooding memory
+    flags = ["-rnIE", "--max-count", str(MAX_RESULTS + 1)]
     if not case_sensitive:
         flags.append("-i")
 
-    # Use -E for extended regex, -F for fixed-string if pattern has no regex metacharacters
-    has_meta = bool(re.search(r"[.*+?^$(){}[\]|\\]", pattern))
-    if not has_meta:
-        flags.append("-F")
-
-    cmd = ["grep"] + exclude_args + flags + [pattern, str(target)]
+    # -e keeps patterns that start with a dash from being read as options
+    cmd = ["grep"] + exclude_args + flags + ["-e", pattern, str(target)]
 
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
     except (FileNotFoundError, PermissionError):
@@ -122,9 +120,12 @@ def _python_grep(pattern: str, target: Path, case_sensitive: bool) -> str:
             continue
 
         try:
-            text = entry.read_text(errors="replace")
+            text = entry.read_text(encoding="utf-8", errors="replace")
         except (OSError, PermissionError):
             continue
+
+        if "\0" in text:
+            continue  # binary
 
         for lineno, line in enumerate(text.splitlines(), start=1):
             if compiled.search(line):
@@ -158,8 +159,10 @@ def grep_search(pattern: str, path: str = ".", case_sensitive: bool = True) -> s
     if not target.is_dir():
         return f"Error: {path} is not a directory"
 
-    # Try native grep first (much faster), fall back to Python
-    result = _native_grep(pattern, target, case_sensitive)
+    # Try native grep first (much faster), fall back to Python. Perl-style
+    # syntax models like to use (\d, lookaheads, lazy matches) needs Python.
+    needs_python = re.search(r"\\[dDAZ]|\(\?|[*+?}]\?", pattern)
+    result = None if needs_python else _native_grep(pattern, target, case_sensitive)
     if result is not None:
         return result
 

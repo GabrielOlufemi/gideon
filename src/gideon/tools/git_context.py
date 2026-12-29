@@ -24,7 +24,15 @@ GIT_CONTEXT_SCHEMA = {
 def get_git_context() -> str:
     """Return a snapshot of git state: branch, recent commits, and working tree status."""
 
-    if not (BASE_PATH / ".git").exists():
+    # Ask git rather than looking for .git, so subfolders of a repo work too
+    try:
+        inside = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=10, cwd=BASE_PATH,
+        ).stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        inside = False
+    if not inside:
         return "Not a git repository (or .git not found)."
 
     parts = []

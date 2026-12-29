@@ -54,8 +54,8 @@ Then just talk to it like you would a pair programmer. It already knows what's i
 | `/sessions` | List saved sessions for this project |
 | `/restore <n>` | Restore a previous session |
 | `/delete <n>` | Delete a session |
-| `/rewind` | Rewind conversation history and restore codebase to a previous turn |
-| `quit` / `exit` / `leave` | End the session |
+| `/rewind` | Undo a previous message, its replies and the file edits made since |
+| `quit` / `exit` / `leave` (or `/exit`) | End the session |
 
 ## Features
 
@@ -67,7 +67,7 @@ Then just talk to it like you would a pair programmer. It already knows what's i
 - **Multi-model** — pick from recommended models or browse everything on OpenRouter
 - **Project memory** — Gideon can save durable facts about your project to `.gideon/memory.md` so future sessions pick up where you left off. Cap at 2 KB.
 - **Git awareness** — Gideon sees branch, recent commits, and working tree state automatically
-- **Codebase rewind** — `/rewind` undoes not just the conversation but also any file edits made during those turns
+- **Codebase rewind** — `/rewind` undoes not just the conversation but also file writes, edits and moves made during those turns. Changes made by shell commands can't be undone, so Gideon lists those for you to check
 - **Path safety** — operations are scoped to the directory you launched Gideon in
 
 ## How it works
@@ -84,6 +84,8 @@ src/gideon/          # package source
   loop.py            # the interactive chat loop
   display.py         # streaming output, panels, context bar, diff display
   tools/             # tools the agent can use (read, write, edit, bash, grep, etc.)
+  context.py         # keeps requests inside the model's context window
+  file_history.py    # file snapshots behind /rewind
   tools_config.py    # tool schemas + destructive tool list
   commands/          # slash commands (/config, etc.)
   system_prompt.py   # the prompt that shapes the agent
@@ -91,6 +93,7 @@ src/gideon/          # package source
   session_manager.py # session persistence and metadata
   openrouter.py      # API client (streaming, model list, key validation)
   picker.py          # terminal selection UI
+tests/               # pytest suite (pip install -e '.[dev]' && pytest)
 build.sh             # builds the standalone binary
 install.sh           # the curl | sh installer (Linux/macOS)
 install.ps1          # the irm | iex installer (Windows)

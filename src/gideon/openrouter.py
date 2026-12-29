@@ -7,6 +7,8 @@ WRITE_LIMIT = 10.0
 READ_LIMIT = 300.0
 POOL_LIMIT = 10.0
 
+DEFAULT_CREDIT_WAIT = 5.0  # when OpenRouter doesn't say how long to wait
+
 TIMEOUT = httpx.Timeout(connect=CONNECT_LIMIT, read=READ_LIMIT, write=WRITE_LIMIT, pool=POOL_LIMIT)
 
 # currently redundant
@@ -48,7 +50,50 @@ def chat(messages: list[dict], model: str, api_key: str, tools: list[dict] = Non
         raise NetworkError("Could not reach OpenRouter")
 
 
-def chat_stream(messages: list[dict], model: str, api_key: str, tools: list[dict] = None):
+def _error_message(err) -> str:
+    """Readable text from an OpenRouter error, including the provider's own reason."""
+    if not isinstance(err, dict):
+        return str(err or "")
+    message = str(err.get("message") or err)
+    raw = (err.get("metadata") or {}).get("raw")
+    return f"{message} ({str(raw)[:500]})" if raw else message
+
+
+def _credits_error(err, retry_after: str | None = None) -> NoCreditsError:
+    """Work out which kind of 402 this is.
+
+    OpenRouter reserves each request's estimated cost until it settles, so it
+    can reject one while the account still has credits. See "Handling 402
+    errors" in https://openrouter.ai/docs/api/reference/limits.md
+    """
+    metadata = (err.get("metadata") or {}) if isinstance(err, dict) else {}
+    source = metadata.get("limit_source")
+    message = _error_message(err)
+
+    if source == "openrouter_in_flight_budget" or (retry_after and not source):
+        try:
+            wait = max(1.0, float(retry_after))
+        except (TypeError, ValueError):
+            wait = DEFAULT_CREDIT_WAIT
+        return NoCreditsError(
+            "OpenRouter is still settling the cost of earlier requests. This is temporary and "
+            "doesn't mean you're out of credits. Try again in a moment.", retry_after=wait)
+
+    if source == "openrouter_key_limit":
+        return NoCreditsError(
+            "This API key has reached its own spending limit, which is separate from your "
+            f"balance. Raise it in your OpenRouter key settings. {message}".strip())
+
+    if metadata.get("reason") == "weight_exceeds_budget" or "fewer max_tokens" in message:
+        return NoCreditsError(
+            "This request costs more than OpenRouter allows for your current balance. "
+            f"Add credits or start a shorter session. {message}".strip(), too_expensive=True)
+
+    return NoCreditsError(f"OpenRouter reports insufficient credits. {message}".strip())
+
+
+def chat_stream(messages: list[dict], model: str, api_key: str, tools: list[dict] = None,
+                max_tokens: int | None = None):
     """Stream a chat completion. Yields content tokens as strings, then yields the final message dict."""
 
     body = {
@@ -57,6 +102,9 @@ def chat_stream(messages: list[dict], model: str, api_key: str, tools: list[dict
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+
+    if max_tokens:
+        body["max_tokens"] = max_tokens
 
     if tools:
         body["tools"] = tools
@@ -74,20 +122,26 @@ def chat_stream(messages: list[dict], model: str, api_key: str, tools: list[dict
 
                 if response.status_code == 401:
                     raise AuthError("API key rejected")
-                if response.status_code == 402:
-                    raise NoCreditsError("Insufficient credits")
                 if response.status_code != 200:
-                    raise NetworkError(f"OpenRouter returned status {response.status_code}")
+                    response.read()
+                    try:
+                        err = response.json().get("error")
+                    except (ValueError, AttributeError):
+                        err = None
+                    if response.status_code == 402:
+                        raise _credits_error(err, response.headers.get("Retry-After"))
+                    detail = _error_message(err)
+                    raise NetworkError(
+                        f"OpenRouter returned status {response.status_code}"
+                        + (f": {detail}" if detail else "")
+                    )
 
                 content_so_far = ""
                 tool_calls_by_index = {}
                 usage = None
-                has_tool_calls = False
-                message_yielded = False
+                finish_reason = None
 
                 for line in response.iter_lines():
-                    if not line:
-                        continue
                     if not line.startswith("data: "):
                         continue
 
@@ -102,103 +156,68 @@ def chat_stream(messages: list[dict], model: str, api_key: str, tools: list[dict
 
                     # OpenRouter sends SSE error events when the context is too
                     # long, credits are exhausted, or the model is unavailable.
-                    # These have an "error" key instead of "choices" — surface
-                    # them immediately instead of silently dropping them.
-                    if "error" in chunk:
-                        err = chunk["error"]
-                        msg = err.get("message", str(err))
-                        raise NetworkError(f"OpenRouter: {msg}")
+                    # Surface them instead of silently dropping them.
+                    if chunk.get("error"):
+                        if isinstance(chunk["error"], dict) and str(chunk["error"].get("code")) == "402":
+                            raise _credits_error(chunk["error"])
+                        raise NetworkError(f"OpenRouter: {_error_message(chunk['error'])}")
 
-                    choices_list = chunk.get("choices", [{}])
-                    if not choices_list:
-                        continue
-                    choice = choices_list[0]
-                    delta = choice.get("delta", {})
-                    finish_reason = choice.get("finish_reason")
-
-                    # Capture usage from the chunk if present
-                    if "usage" in chunk:
+                    # Must come before the choices check: the usage chunk often
+                    # arrives last, with an empty choices list.
+                    if chunk.get("usage"):
                         usage = chunk["usage"]
 
-                    # Content tokens
-                    content = delta.get("content")
-                    if content:
-                        content_so_far += content
-                        yield content
+                    choices_list = chunk.get("choices")
+                    if choices_list:
+                        choice = choices_list[0]
+                        delta = choice.get("delta") or {}
+                        finish_reason = choice.get("finish_reason") or finish_reason
 
-                    # Tool call deltas — accumulate by index
-                    tool_calls = delta.get("tool_calls")
-                    if tool_calls:
-                        has_tool_calls = True
-                        for tc in tool_calls:
-                            idx = tc["index"]
-                            if idx not in tool_calls_by_index:
-                                tool_calls_by_index[idx] = {
-                                    "id": tc.get("id", ""),
-                                    "type": tc.get("type", "function"),
-                                    "function": {"name": "", "arguments": ""}
-                                }
-                            acc = tool_calls_by_index[idx]
+                        content = delta.get("content")
+                        if content:
+                            content_so_far += content
+                            yield content
+
+                        # Tool call deltas — accumulate by index
+                        for tc in delta.get("tool_calls") or []:
+                            acc = tool_calls_by_index.setdefault(tc.get("index", 0), {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            })
                             if tc.get("id"):
                                 acc["id"] = tc["id"]
                             if tc.get("type"):
                                 acc["type"] = tc["type"]
-                            if "function" in tc:
-                                if tc["function"].get("name"):
-                                    acc["function"]["name"] += tc["function"]["name"]
-                                if tc["function"].get("arguments"):
-                                    acc["function"]["arguments"] += tc["function"]["arguments"]
+                            fn = tc.get("function") or {}
+                            acc["function"]["name"] += fn.get("name") or ""
+                            acc["function"]["arguments"] += fn.get("arguments") or ""
 
-                    # Stream finished — yield the message now, but keep the
-                    # outer loop running so we capture the usage chunk that some
-                    # providers (DeepSeek) send AFTER finish_reason. Yielding
-                    # pauses the generator; the stream stays open until [DONE].
-                    if finish_reason and not message_yielded:
-                        message_yielded = True
-                        message = {
-                            "role": "assistant",
-                            "content": content_so_far or None,
-                            "finish_reason": finish_reason,
-                        }
-                        # Only include tool_calls if we actually collected any
-                        if tool_calls_by_index:
-                            message["tool_calls"] = [
-                                tool_calls_by_index[i]
-                                for i in sorted(tool_calls_by_index.keys())
-                            ]
-                        if usage:
-                            message["usage"] = {
-                                "prompt_tokens": usage.get("prompt_tokens", 0),
-                                "completion_tokens": usage.get("completion_tokens", 0),
-                            }
-                        yield message
-                        if usage:
-                            return  # Already have usage, stop early
-                        # No usage yet — keep the outer loop reading the
-                        # remaining lines so the trailing usage chunk lands.
+                    # Some providers send usage after finish_reason, so only
+                    # stop early once we have both.
+                    if finish_reason and usage:
+                        break
 
-                # If we never got a finish_reason, yield what we have anyway
-                if content_so_far or tool_calls_by_index:
-                    message = {
-                        "role": "assistant",
-                        "content": content_so_far or None
+                message = {"role": "assistant", "content": content_so_far or None}
+                if finish_reason:
+                    message["finish_reason"] = finish_reason
+                if tool_calls_by_index:
+                    message["tool_calls"] = [
+                        tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
+                    ]
+                if usage:
+                    message["usage"] = {
+                        "prompt_tokens": usage.get("prompt_tokens") or 0,
+                        "completion_tokens": usage.get("completion_tokens") or 0,
                     }
-                    if tool_calls_by_index:
-                        message["tool_calls"] = [
-                            tool_calls_by_index[i]
-                            for i in sorted(tool_calls_by_index.keys())
-                        ]
-                    if usage:
-                        message["usage"] = {
-                            "prompt_tokens": usage.get("prompt_tokens", 0),
-                            "completion_tokens": usage.get("completion_tokens", 0),
-                        }
-                    yield message
+                yield message
 
         except httpx.TimeoutException:
             raise NetworkError("Request to OpenRouter timed out. Try again in a moment")
         except httpx.ConnectError:
             raise NetworkError("Could not reach OpenRouter")
+        except httpx.TransportError as e:
+            raise NetworkError(f"Connection to OpenRouter was lost: {e}")
 
 def validate_key(api_key: str) -> bool:
 
@@ -236,11 +255,11 @@ def validate_key(api_key: str) -> bool:
         raise NetworkError("Could not reach OpenRouter")
     
 
-def fetch_models() -> list[dict]:
+def fetch_models(timeout=TIMEOUT) -> list[dict]:
     try:
         response = httpx.get(
             url="https://openrouter.ai/api/v1/models",
-            timeout=TIMEOUT
+            timeout=timeout
         )
 
         if response.status_code != 200:
@@ -256,3 +275,5 @@ def fetch_models() -> list[dict]:
         raise NetworkError("Request to OpenRouter timed out. Try again in a moment")
     except httpx.ConnectError:
         raise NetworkError("Could not reach OpenRouter")
+    except httpx.TransportError as e:
+        raise NetworkError(f"Connection to OpenRouter was lost: {e}")

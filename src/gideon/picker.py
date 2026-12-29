@@ -31,7 +31,7 @@ def pick_session(session_dir: Path) -> Path:
 
     choices += [
         questionary.Choice(
-            title=f"{i}. {session["display"]}",
+            title=f"{i}. {session['display']}",
             value=session["path"]
         )
 
